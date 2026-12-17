@@ -26,7 +26,7 @@ env:
 jobs:
   ios:
     name: iOS (IPA & TIPA)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -54,12 +54,16 @@ jobs:
           fi
           echo "root=$(dirname "$proj")" >> "$GITHUB_OUTPUT"
 
-      - name: Build iOS Release Archive
+      - name: Select Xcode & Build iOS Release Archive
         working-directory: ${{ steps.src.outputs.root }}
         env:
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          xcode_26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$xcode_26" ]]; then
+            sudo xcode-select -s "$xcode_26/Contents/Developer"
+          fi
           xcodebuild -version
           set +e
           xcodebuild archive \
@@ -162,20 +166,18 @@ jobs:
         with:
           gradle-version: '9.6.0'
 
-      - name: Build Android Mobile Release
+      - name: Build Android Mobile APKs & AAB
         working-directory: ${{ steps.src.outputs.root }}
-        run: gradle :app-mobile:assembleRelease :app-mobile:bundleRelease --no-daemon
-
-      - name: Stage Android Mobile Outputs
         shell: bash
         run: |
           set -euo pipefail
-          root="${{ steps.src.outputs.root }}"
           out="$RUNNER_TEMP/out/Android-Mobile"
           mkdir -p "$out/ARM64-v8a" "$out/armeabi-v7a"
-          cp "$root"/app-mobile/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-Mobile-${APP_VERSION}-arm64-v8a.apk"
-          cp "$root"/app-mobile/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-Mobile-${APP_VERSION}-armeabi-v7a.apk"
-          cp "$root"/app-mobile/build/outputs/bundle/release/*.aab "$out/NightFlex-Mobile-${APP_VERSION}.aab"
+
+          gradle :app-mobile:assembleRelease --no-daemon
+          cp app-mobile/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-Mobile-${APP_VERSION}-arm64-v8a.apk"
+          cp app-mobile/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-Mobile-${APP_VERSION}-armeabi-v7a.apk"
+
           aapt2_bin="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1 || true)"
           if [[ -n "$aapt2_bin" ]]; then
             for apk in "$out/ARM64-v8a/NightFlex-Mobile-${APP_VERSION}-arm64-v8a.apk" "$out/armeabi-v7a/NightFlex-Mobile-${APP_VERSION}-armeabi-v7a.apk"; do
@@ -184,6 +186,11 @@ jobs:
               echo "$badging" | grep -q "launchable-activity: name='com.nightflex.tv.mobile.MainActivity'"
             done
           fi
+
+          sed -i 's/isEnable = true/isEnable = false/' app-mobile/build.gradle.kts
+          rm -rf app-mobile/build/intermediates/shrunk_resources_proto_format
+          gradle :app-mobile:bundleRelease --no-daemon
+          cp app-mobile/build/outputs/bundle/release/*.aab "$out/NightFlex-Mobile-${APP_VERSION}.aab"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -235,20 +242,18 @@ jobs:
         with:
           gradle-version: '9.6.0'
 
-      - name: Build Android TV Release
+      - name: Build Android TV APKs & AAB
         working-directory: ${{ steps.src.outputs.root }}
-        run: gradle :app-tv:assembleRelease :app-tv:bundleRelease --no-daemon
-
-      - name: Stage Android TV Outputs
         shell: bash
         run: |
           set -euo pipefail
-          root="${{ steps.src.outputs.root }}"
           out="$RUNNER_TEMP/out/Android-TV"
           mkdir -p "$out/ARM64-v8a" "$out/armeabi-v7a"
-          cp "$root"/app-tv/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-TV-${APP_VERSION}-arm64-v8a.apk"
-          cp "$root"/app-tv/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-TV-${APP_VERSION}-armeabi-v7a.apk"
-          cp "$root"/app-tv/build/outputs/bundle/release/*.aab "$out/NightFlex-TV-${APP_VERSION}.aab"
+
+          gradle :app-tv:assembleRelease --no-daemon
+          cp app-tv/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-TV-${APP_VERSION}-arm64-v8a.apk"
+          cp app-tv/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-TV-${APP_VERSION}-armeabi-v7a.apk"
+
           aapt2_bin="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1 || true)"
           if [[ -n "$aapt2_bin" ]]; then
             for apk in "$out/ARM64-v8a/NightFlex-TV-${APP_VERSION}-arm64-v8a.apk" "$out/armeabi-v7a/NightFlex-TV-${APP_VERSION}-armeabi-v7a.apk"; do
@@ -257,6 +262,11 @@ jobs:
               echo "$badging" | grep -q "launchable-activity: name='com.nightflex.tv.tv.TvMainActivity'"
             done
           fi
+
+          sed -i 's/isEnable = true/isEnable = false/' app-tv/build.gradle.kts
+          rm -rf app-tv/build/intermediates/shrunk_resources_proto_format
+          gradle :app-tv:bundleRelease --no-daemon
+          cp app-tv/build/outputs/bundle/release/*.aab "$out/NightFlex-TV-${APP_VERSION}.aab"
 
       - uses: actions/upload-artifact@v4
         with:
