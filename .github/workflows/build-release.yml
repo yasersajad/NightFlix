@@ -26,7 +26,7 @@ env:
 jobs:
   ios:
     name: iOS (IPA & TIPA)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +60,8 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          xcodebuild -version
+          set +e
           xcodebuild archive \
             -project "NightFlex.xcodeproj" \
             -scheme "NightFlex" \
@@ -73,7 +75,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_IDENTITY="" \
-            DEVELOPMENT_TEAM=""
+            DEVELOPMENT_TEAM="" > "$RUNNER_TEMP/xcodebuild.log" 2>&1
+          xb_status=$?
+          set -e
+          if [[ $xb_status -ne 0 ]]; then
+            grep -E "error:|fatal error:" "$RUNNER_TEMP/xcodebuild.log" | head -n 60 || true
+            tail -n 60 "$RUNNER_TEMP/xcodebuild.log" || true
+            exit $xb_status
+          fi
 
       - name: Package IPA & TIPA
         shell: bash
@@ -143,7 +152,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
       - name: Accept Android SDK Licenses
         shell: bash
@@ -151,7 +160,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.6.0'
 
       - name: Build Android Mobile Release
         working-directory: ${{ steps.src.outputs.root }}
@@ -216,7 +225,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
       - name: Accept Android SDK Licenses
         shell: bash
@@ -224,7 +233,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.6.0'
 
       - name: Build Android TV Release
         working-directory: ${{ steps.src.outputs.root }}
