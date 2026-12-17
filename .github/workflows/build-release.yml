@@ -1,0 +1,353 @@
+name: NightFlex Release Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version
+        required: false
+        default: '1.1.6'
+        type: string
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightflex-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_VERSION: ${{ inputs.version || '1.1.6' }}
+
+jobs:
+  ios:
+    name: iOS (IPA & TIPA)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract NightFlex Archive
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "NightFlex.zip" ]]; then
+            zip_path="$PWD/NightFlex.zip"
+          else
+            zip_path="$(find . -maxdepth 2 -type f -name "*.zip" -not -path "./.git/*" | head -n 1 || true)"
+          fi
+          if [[ -z "$zip_path" ]]; then
+            echo "::error::No ZIP archive found in repository root."
+            exit 1
+          fi
+          extract_dir="$RUNNER_TEMP/src"
+          rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+          unzip -q -o "$zip_path" -x "*/.git/*" ".git/*" -d "$extract_dir"
+          proj="$(find "$extract_dir" -maxdepth 4 -type d -name "*.xcodeproj" | head -n 1 || true)"
+          if [[ -z "$proj" ]]; then
+            echo "::error::No .xcodeproj found inside $zip_path."
+            exit 1
+          fi
+          echo "root=$(dirname "$proj")" >> "$GITHUB_OUTPUT"
+
+      - name: Build iOS Release Archive
+        working-directory: ${{ steps.src.outputs.root }}
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "NightFlex.xcodeproj" \
+            -scheme "NightFlex" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/NightFlex.xcarchive" \
+            PRODUCT_NAME=NightFlex \
+            PRODUCT_BUNDLE_IDENTIFIER=com.nightflex.tv \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package IPA & TIPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid
+          app_path="$(find "$RUNNER_TEMP/NightFlex.xcarchive/Products/Applications" -maxdepth 1 -type d -name "*.app" | head -n 1)"
+          out="$RUNNER_TEMP/out/iOS"
+          mkdir -p "$out" "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/tipa/Payload"
+
+          ditto "$app_path" "$RUNNER_TEMP/ipa/Payload/NightFlex.app"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$out/NightFlex-iOS-${APP_VERSION}.ipa" Payload)
+
+          ditto "$app_path" "$RUNNER_TEMP/tipa/Payload/NightFlex.app"
+          cat > "$RUNNER_TEMP/tipa/entitlements.plist" << 'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>application-identifier</key>
+            <string>SINGULARITY.com.nightflex.tv</string>
+            <key>get-task-allow</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+          ldid -S"$RUNNER_TEMP/tipa/entitlements.plist" "$RUNNER_TEMP/tipa/Payload/NightFlex.app"
+          (cd "$RUNNER_TEMP/tipa" && zip -qry "$out/NightFlex-iOS-${APP_VERSION}.tipa" Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS-Release
+          path: ${{ runner.temp }}/out/iOS
+          if-no-files-found: error
+
+  android-mobile:
+    name: Android Mobile (APK & AAB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract NightFlex Archive
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "NightFlex.zip" ]]; then
+            zip_path="$PWD/NightFlex.zip"
+          else
+            zip_path="$(find . -maxdepth 2 -type f -name "*.zip" -not -path "./.git/*" | head -n 1 || true)"
+          fi
+          if [[ -z "$zip_path" ]]; then
+            echo "::error::No ZIP archive found in repository root."
+            exit 1
+          fi
+          extract_dir="$RUNNER_TEMP/src"
+          rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+          unzip -q -o "$zip_path" -x "*/.git/*" ".git/*" -d "$extract_dir"
+          andr="$(find "$extract_dir" -maxdepth 4 -type d -name "android" | head -n 1 || true)"
+          if [[ -z "$andr" ]]; then
+            echo "::error::No android directory found inside $zip_path."
+            exit 1
+          fi
+          rm -f "$andr/local.properties"
+          echo "root=$andr" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Android Mobile Release
+        working-directory: ${{ steps.src.outputs.root }}
+        run: gradle :app-mobile:assembleRelease :app-mobile:bundleRelease --no-daemon
+
+      - name: Stage Android Mobile Outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${{ steps.src.outputs.root }}"
+          out="$RUNNER_TEMP/out/Android-Mobile"
+          mkdir -p "$out/ARM64-v8a" "$out/armeabi-v7a"
+          cp "$root"/app-mobile/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-Mobile-${APP_VERSION}-arm64-v8a.apk"
+          cp "$root"/app-mobile/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-Mobile-${APP_VERSION}-armeabi-v7a.apk"
+          cp "$root"/app-mobile/build/outputs/bundle/release/*.aab "$out/NightFlex-Mobile-${APP_VERSION}.aab"
+          aapt2_bin="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1 || true)"
+          if [[ -n "$aapt2_bin" ]]; then
+            for apk in "$out/ARM64-v8a/NightFlex-Mobile-${APP_VERSION}-arm64-v8a.apk" "$out/armeabi-v7a/NightFlex-Mobile-${APP_VERSION}-armeabi-v7a.apk"; do
+              badging="$("$aapt2_bin" dump badging "$apk")"
+              echo "$badging" | grep -q "package: name='com.nightflex.tv'"
+              echo "$badging" | grep -q "launchable-activity: name='com.nightflex.tv.mobile.MainActivity'"
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-Mobile-Release
+          path: ${{ runner.temp }}/out/Android-Mobile
+          if-no-files-found: error
+
+  android-tv:
+    name: Android TV (APK & AAB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract NightFlex Archive
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "NightFlex.zip" ]]; then
+            zip_path="$PWD/NightFlex.zip"
+          else
+            zip_path="$(find . -maxdepth 2 -type f -name "*.zip" -not -path "./.git/*" | head -n 1 || true)"
+          fi
+          if [[ -z "$zip_path" ]]; then
+            echo "::error::No ZIP archive found in repository root."
+            exit 1
+          fi
+          extract_dir="$RUNNER_TEMP/src"
+          rm -rf "$extract_dir" && mkdir -p "$extract_dir"
+          unzip -q -o "$zip_path" -x "*/.git/*" ".git/*" -d "$extract_dir"
+          andr="$(find "$extract_dir" -maxdepth 4 -type d -name "android" | head -n 1 || true)"
+          if [[ -z "$andr" ]]; then
+            echo "::error::No android directory found inside $zip_path."
+            exit 1
+          fi
+          rm -f "$andr/local.properties"
+          echo "root=$andr" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Android TV Release
+        working-directory: ${{ steps.src.outputs.root }}
+        run: gradle :app-tv:assembleRelease :app-tv:bundleRelease --no-daemon
+
+      - name: Stage Android TV Outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${{ steps.src.outputs.root }}"
+          out="$RUNNER_TEMP/out/Android-TV"
+          mkdir -p "$out/ARM64-v8a" "$out/armeabi-v7a"
+          cp "$root"/app-tv/build/outputs/apk/release/*arm64-v8a*.apk "$out/ARM64-v8a/NightFlex-TV-${APP_VERSION}-arm64-v8a.apk"
+          cp "$root"/app-tv/build/outputs/apk/release/*armeabi-v7a*.apk "$out/armeabi-v7a/NightFlex-TV-${APP_VERSION}-armeabi-v7a.apk"
+          cp "$root"/app-tv/build/outputs/bundle/release/*.aab "$out/NightFlex-TV-${APP_VERSION}.aab"
+          aapt2_bin="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f | sort -V | tail -n 1 || true)"
+          if [[ -n "$aapt2_bin" ]]; then
+            for apk in "$out/ARM64-v8a/NightFlex-TV-${APP_VERSION}-arm64-v8a.apk" "$out/armeabi-v7a/NightFlex-TV-${APP_VERSION}-armeabi-v7a.apk"; do
+              badging="$("$aapt2_bin" dump badging "$apk")"
+              echo "$badging" | grep -q "package: name='com.nightflex.tv.tv'"
+              echo "$badging" | grep -q "launchable-activity: name='com.nightflex.tv.tv.TvMainActivity'"
+            done
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android-TV-Release
+          path: ${{ runner.temp }}/out/Android-TV
+          if-no-files-found: error
+
+  windows:
+    name: Windows Desktop ${{ matrix.arch }} (EXE)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rid: win-x64
+          - arch: x86
+            rid: win-x86
+          - arch: ARM64
+            rid: win-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract NightFlex Archive
+        id: src
+        shell: pwsh
+        run: |
+          $zip = if (Test-Path "NightFlex.zip") { Get-Item "NightFlex.zip" } else { Get-ChildItem -Path . -Filter *.zip -File | Select-Object -First 1 }
+          if (-not $zip) {
+            Write-Error "No ZIP archive found in repository root."
+            exit 1
+          }
+          $ext = "$env:RUNNER_TEMP\src"
+          if (Test-Path $ext) { Remove-Item -Recurse -Force $ext }
+          New-Item -ItemType Directory -Path $ext | Out-Null
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            7z x "$($zip.FullName)" "-o$ext" '-xr!.git/*' -y | Out-Null
+          } else {
+            Expand-Archive -Path $zip.FullName -DestinationPath $ext -Force
+          }
+          $win = Get-ChildItem -Path $ext -Directory -Filter "windows" -Recurse | Select-Object -First 1
+          if (-not $win) {
+            Write-Error "No windows directory found inside $($zip.Name)."
+            exit 1
+          }
+          "root=$($win.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish & Build Windows Installer
+        shell: pwsh
+        run: |
+          $winRoot = "${{ steps.src.outputs.root }}"
+          dotnet publish "$winRoot\NightFlex.Desktop\NightFlex.Desktop.csproj" -c Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.arch }} --self-contained true
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $fallback = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $fallback) { $iscc = $fallback } else { choco install innosetup -y; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          }
+          & $iscc "/DARCH=${{ matrix.arch }}" "$winRoot\installer\NightFlex.iss"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-${{ matrix.arch }}-Release
+          path: ${{ steps.src.outputs.root }}\installer\output\*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ios, android-mobile, android-tv, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: NightFlex-${{ env.APP_VERSION }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightFlex-${{ env.APP_VERSION }}-All-Platforms
+          path: NightFlex-${{ env.APP_VERSION }}
+
+      - name: Create & Upload GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${APP_VERSION}"
+          mapfile -t assets < <(find "NightFlex-${APP_VERSION}" -type f \( -name "*.ipa" -o -name "*.tipa" -o -name "*.apk" -o -name "*.aab" -o -name "*.exe" \))
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No release binaries were produced."
+            exit 1
+          fi
+          if ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "${{ github.repository }}" \
+              --title "NightFlex ${tag}" \
+              --notes "NightFlex ${tag} Multi-Platform Release (iOS IPA/TIPA, Android Mobile, Android TV, Windows Desktop x64/x86/ARM64)."
+          fi
+          gh release upload "$tag" "${assets[@]}" --repo "${{ github.repository }}" --clobber
